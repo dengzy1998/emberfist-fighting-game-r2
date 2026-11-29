@@ -1,0 +1,6 @@
+[
+  { "name": "1-fight.jpg", "query": "?shot=fight&seed=1" },
+  { "name": "2-select.jpg", "query": "?shot=select&seed=1" },
+  { "name": "3-upgrade.jpg", "query": "?shot=upgrade&seed=1" },
+  { "name": "4-dojo-phone.jpg", "query": "?shot=dojo-phone&seed=1", "width": 720, "height": 1280 }
+]
