@@ -1,427 +1,497 @@
-// EMBERFIST — main: the game loop and the screen state machine.
-// One job: own the screens (title, select, fight, upgrade, dojo, match end)
-// and wire combat + AI + audio + render together. The fight rules live in
-// combat.js, the opponents in ai.js, the drawing in render.js.
-import { LADDER, W, H } from './config.js';
-import { FIGHTERS, fighterById } from './fighters.js';
-import { createFight, stepFight } from './combat.js';
-import { aiInput, createAI, createDemoDriver, demoInputs } from './ai.js';
-import { buyUnlock, dojoOffers, loadMeta, rollUpgrades, saveMeta, stageCoins, upgradeById } from './upgrades.js';
-import { stageByIndex } from './stages.js';
-import { sfx, startMusic, stopMusic, toggleMute, unlockAudio } from './audio.js';
-import { attachInput, anyKeyPressed, consumeClick, endFrame, playerInputs, wasPressed } from './input.js';
+// EMBERFIST — main: the game loop and the screens.
+// One job: own the state machine — title, select, fight, upgrade, win,
+// dojo, demo — and wire input, combat, render and audio together.
 import {
-  drawDojo, drawFight, drawMatchEnd, drawSelect, drawTitle, drawUpgrade,
+  LADDER,
+} from './config.js';
+import {
+  FIGHTERS,
+  fighterById,
+} from './fighters.js';
+import {
+  anyKeyPressed,
+  attachInput,
+  consumeClick,
+  endFrame,
+  playerInputs,
+  wasPressed,
+} from './input.js';
+import {
+  createFight,
+  stepFight,
+} from './combat.js';
+import {
+  aiInput,
+  createAI,
+  createDemoDriver,
+  demoInputs,
+} from './ai.js';
+import {
+  stageByIndex,
+  versusStage,
+} from './stages.js';
+import {
+  buyUnlock,
+  dojoOffers,
+  loadMeta,
+  rollUpgrades,
+  saveMeta,
+  stageCoins,
+} from './upgrades.js';
+import {
+  mulberry32,
+} from './random.js';
+import {
+  DOJO_CARDS,
+  DOJO_CARDS_TALL,
+  SELECT_GRID,
+  TITLE_MENU,
+  UPGRADE_CARDS,
+  render,
 } from './render.js';
-import { mulberry32 } from './random.js';
-import { stageShot } from './shots.js';
+import {
+  ensureAudio,
+  isMuted,
+  setMuted,
+  sfx,
+  startMusic,
+} from './audio.js';
+import {
+  shotScene,
+} from './shots.js';
 
 const canvas = document.getElementById('game');
 const ctx = canvas.getContext('2d');
 const statusEl = document.getElementById('status');
-const params = new URLSearchParams(location.search);
-const SHOT = params.get('shot');
-const SEED = Number(params.get('seed') || 1);
+const params = new URLSearchParams(window.location.search);
 
-export const game = {
-  screen: 'title', // title | select | fight | upgrade | dojo | end
-  mode: 'arcade', // arcade | versus | demo
-  meta: loadMeta(),
-  stageIndex: 0,
-  fight: null,
-  ai: null,
-  driver: null,
-  upgradesOwned: [],
-  select: null,
-  upgrade: null,
-  dojoSelected: 0,
-  end: null,
-  frame: 0,
-  rand: mulberry32(SEED),
-  shotMode: Boolean(SHOT),
+let meta = loadMeta();
+let screen = 'title';
+let mode = 'arcade';
+let t = 0;
+let menuIndex = 0;
+let cursor1 = 0;
+let cursor2 = 1;
+let picking = 'p1';
+let picked1 = null;
+let picked2 = null;
+let fight = null;
+let fightAI = null;
+let demoDriver = null;
+let stageIndex = 0;
+let versusStageIdx = 0;
+let versusMatches = 0;
+let ownedUpgrades = [];
+let upgradeOffers = [];
+let upgradeSelected = 0;
+let coinsEarned = 0;
+let paused = false;
+let audioStarted = false;
+
+const MENU_ITEMS = [
+  { id: 'arcade', label: 'ARCADE LADDER' },
+  { id: 'versus', label: 'VERSUS — 2 PLAYERS' },
+  { id: 'dojo', label: 'THE DOJO' },
+  { id: 'demo', label: 'DEMO — AI VS AI' },
+];
+
+const IDLE_INPUT = {
+  left: false, right: false, jump: false, block: false,
+  jabPressed: false, heavyPressed: false, specialPressed: false, jumpPressed: false,
 };
 
-/**
- * The Dojo has a real phone layout: on a portrait viewport it renders
- * portrait (720x1280, bottom tab bar, tappable cards); every other screen
- * stays 1280x720. Called every frame; the size only changes when it must.
- */
-function fitCanvasForScreen() {
-  const portrait = window.innerWidth < window.innerHeight;
-  if (game.screen === 'dojo' && portrait) {
-    if (canvas.width !== 720 || canvas.height !== 1280) {
-      canvas.width = 720;
-      canvas.height = 1280;
-    }
-  } else if (canvas.width !== 1280 || canvas.height !== 720) {
-    canvas.width = 1280;
-    canvas.height = 720;
-  }
+function setStatus(text) {
+  if (statusEl) statusEl.textContent = text;
 }
 
-function labelForFight() {
-  if (game.mode === 'arcade') {
-    const s = LADDER[game.stageIndex];
-    return `${s.name} — ${s.sub} · Upgrades: ${game.upgradesOwned.length}`;
-  }
-  if (game.mode === 'demo') return 'DEMO — AI vs AI · press any key for the title';
-  return `${stageByIndex(game.stageIndex).name} — VERSUS · first to 2 rounds`;
+function wakeAudio() {
+  if (audioStarted) return;
+  audioStarted = true;
+  ensureAudio();
+  startMusic();
+}
+window.addEventListener('keydown', wakeAudio);
+window.addEventListener('mousedown', wakeAudio);
+
+function currentStage() {
+  if (mode === 'arcade') return stageByIndex(stageIndex);
+  return versusStage(versusStageIdx);
 }
 
-function startArcade() {
-  game.mode = 'arcade';
-  game.stageIndex = 0;
-  game.upgradesOwned = [];
-  openSelect();
+function inBox(click, box, index, vertical) {
+  if (!click) return false;
+  if (vertical) {
+    const y = box.y + index * (box.h + box.gap);
+    return click.x >= box.x && click.x <= box.x + box.w && click.y >= y && click.y <= y + box.h;
+  }
+  const x = box.x + index * (box.w + box.gap);
+  return click.x >= x && click.x <= x + box.w && click.y >= box.y && click.y <= box.y + box.h;
+}
+
+function gridHit(click, grid) {
+  if (!click) return -1;
+  const col = Math.floor((click.x - grid.x) / (grid.w + grid.gap));
+  const row = Math.floor((click.y - grid.y) / (grid.h + grid.gap));
+  if (col < 0 || col >= grid.cols || row < 0 || row >= 2) return -1;
+  const cellX = grid.x + col * (grid.w + grid.gap);
+  const cellY = grid.y + row * (grid.h + grid.gap);
+  if (click.x > cellX + grid.w || click.y > cellY + grid.h) return -1;
+  return row * grid.cols + col;
+}
+
+function startStage() {
+  const seed = (Date.now() % 2147483647) || 7;
+  fight = createFight(fighterById(picked1.id), fighterById(LADDER[stageIndex].opponent), {
+    p1Upgrades: ownedUpgrades, seed,
+  });
+  fightAI = createAI(seed, stageIndex);
+  paused = false;
+  screen = 'fight';
+  setStatus(`Stage ${stageIndex + 1}: ${picked1.name} versus ${LADDER[stageIndex].opponent}. Round 1.`);
 }
 
 function startVersus() {
-  game.mode = 'versus';
-  game.stageIndex = 0;
-  game.upgradesOwned = [];
-  openSelect();
+  const seed = (Date.now() % 2147483647) || 7;
+  versusStageIdx = versusMatches % 5;
+  versusMatches += 1;
+  fight = createFight(picked1, picked2, { seed });
+  paused = false;
+  screen = 'fight';
+  setStatus(`Versus: ${picked1.name} versus ${picked2.name}. First to 2 rounds.`);
 }
 
-function openSelect() {
-  // Show all 8 fighters; locked ones display greyed with their Dojo cost.
-  game.select = { fighters: FIGHTERS, p1: 0, p2: 1, mode: game.mode, confirmed: false };
-  game.screen = 'select';
-  sfx.select();
+function startDemo() {
+  const seed = (Date.now() % 2147483647) || 7;
+  const rand = mulberry32(seed);
+  const pool = FIGHTERS.filter((d) => !d.locked);
+  const a = pool[Math.floor(rand() * pool.length)];
+  let b = pool[Math.floor(rand() * pool.length)];
+  if (b.id === a.id) b = pool[(pool.indexOf(a) + 3) % pool.length];
+  demoDriver = createDemoDriver(seed);
+  fight = createFight(a, b, { seed });
+  versusStageIdx = versusMatches % 5;
+  versusMatches += 1;
+  mode = 'demo';
+  paused = false;
+  screen = 'fight';
+  setStatus(`Demo: ${a.name} versus ${b.name}. Any key returns to the title.`);
 }
 
-function beginFight() {
-  const p1def = game.select.fighters[game.select.p1];
-  let p2def;
-  if (game.mode === 'arcade') {
-    p2def = fighterById(LADDER[game.stageIndex].opponent);
-  } else {
-    p2def = game.select.fighters[game.select.p2];
+function confirmFighter(def) {
+  if (def.locked && !meta.unlocked.has(def.id)) {
+    sfx('deny');
+    setStatus(`${def.name} is locked. Earn ${def.cost} coins and unlock them in the Dojo.`);
+    return false;
   }
-  game.fight = createFight(p1def, p2def, {
-    stageIndex: game.stageIndex,
-    p1Upgrades: game.upgradesOwned,
-    seed: SEED + game.stageIndex,
-  });
-  game.ai = game.mode === 'arcade' ? createAI(SEED * 31 + game.stageIndex * 17, game.stageIndex) : null;
-  game.driver = game.mode === 'demo' ? createDemoDriver(SEED) : null;
-  game.screen = 'fight';
-  startMusic(game.stageIndex);
-  sfx.round();
+  sfx('select');
+  return true;
 }
 
-function beginDemo() {
-  game.mode = 'demo';
-  game.stageIndex = 2;
-  game.select = {
-    fighters: FIGHTERS, p1: 0, p2: 4, mode: 'demo',
-  };
-  beginFight();
+function moveCursor(cursor, up, down, left, right) {
+  if (wasPressed(up)) cursor = Math.max(0, cursor - 4);
+  if (wasPressed(down)) cursor = Math.min(7, cursor + 4);
+  if (wasPressed(left)) cursor = Math.max(0, cursor - 1);
+  if (wasPressed(right)) cursor = Math.min(7, cursor + 1);
+  return cursor;
+}
+
+function updateTitle(click) {
+  if (wasPressed('KeyW') || wasPressed('ArrowUp')) menuIndex = (menuIndex + MENU_ITEMS.length - 1) % MENU_ITEMS.length;
+  if (wasPressed('KeyS') || wasPressed('ArrowDown')) menuIndex = (menuIndex + 1) % MENU_ITEMS.length;
+  let chosen = null;
+  if (wasPressed('Enter') || wasPressed('Space')) chosen = menuIndex;
+  if (click) {
+    for (let i = 0; i < MENU_ITEMS.length; i += 1) {
+      if (inBox(click, TITLE_MENU, i, true)) chosen = i;
+    }
+  }
+  if (chosen === null) return;
+  const id = MENU_ITEMS[chosen].id;
+  sfx('select');
+  if (id === 'arcade') {
+    mode = 'arcade';
+    stageIndex = 0;
+    ownedUpgrades = [];
+    coinsEarned = 0;
+    cursor1 = 0;
+    picking = 'p1';
+    picked1 = null;
+    screen = 'select';
+    setStatus('Arcade ladder. Choose your fighter.');
+  } else if (id === 'versus') {
+    mode = 'versus';
+    coinsEarned = 0;
+    cursor1 = 0;
+    cursor2 = 1;
+    picking = 'p1';
+    picked1 = null;
+    picked2 = null;
+    screen = 'select';
+    setStatus('Versus. Player 1 picks first.');
+  } else if (id === 'dojo') {
+    screen = 'dojo';
+    setStatus('The Dojo. Spend coins to unlock fighters.');
+  } else if (id === 'demo') {
+    startDemo();
+  }
+}
+
+function updateSelect(click) {
+  if (wasPressed('Escape')) {
+    screen = 'title';
+    return;
+  }
+  if (picking === 'p1') {
+    cursor1 = moveCursor(cursor1, 'KeyW', 'KeyS', 'KeyA', 'KeyD');
+    const hit = gridHit(click, SELECT_GRID);
+    if (hit >= 0) {
+      if (hit === cursor1) {
+        if (confirmFighter(FIGHTERS[hit])) pickFirst(FIGHTERS[hit]);
+      } else {
+        cursor1 = hit;
+      }
+    }
+    if (wasPressed('KeyF') || wasPressed('Enter')) {
+      if (confirmFighter(FIGHTERS[cursor1])) pickFirst(FIGHTERS[cursor1]);
+    }
+  } else {
+    cursor2 = moveCursor(cursor2, 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight');
+    const hit = gridHit(click, SELECT_GRID);
+    if (hit >= 0) {
+      if (hit === cursor2) {
+        if (confirmFighter(FIGHTERS[hit])) pickSecond(FIGHTERS[hit]);
+      } else {
+        cursor2 = hit;
+      }
+    }
+    if (wasPressed('KeyK') || wasPressed('Enter')) {
+      if (confirmFighter(FIGHTERS[cursor2])) pickSecond(FIGHTERS[cursor2]);
+    }
+  }
+}
+
+function pickFirst(def) {
+  picked1 = def;
+  if (mode === 'versus') {
+    picking = 'p2';
+    cursor2 = (cursor1 + 1) % 8;
+    setStatus('Player 2 picks. Arrow keys move, K confirms.');
+  } else {
+    startStage();
+  }
+}
+
+function pickSecond(def) {
+  picked2 = def;
+  startVersus();
+}
+
+function handleFightEvents(events) {
+  for (const e of events) {
+    if (e.type === 'hit') sfx(e.super ? 'special' : 'hit');
+    else if (e.type === 'block') sfx('block');
+    else if (e.type === 'ko') sfx('ko');
+    else if (e.type === 'special') sfx('special');
+    else if (e.type === 'phoenix') sfx('phoenix');
+    else if (e.type === 'roundStart') sfx('fight');
+    if (e.type === 'ko' || e.type === 'timeUp') {
+      const name = e.winner === 0 ? fight.f1.def.name : fight.f2.def.name;
+      setStatus(e.winner === -1 ? 'Draw — the round is fought again.' : `${name} takes round ${fight.round}.`);
+    }
+  }
+}
+
+function updateFight() {
+  if (wasPressed('KeyP')) {
+    paused = !paused;
+    return;
+  }
+  if (paused) return;
+  let in1 = IDLE_INPUT;
+  let in2 = IDLE_INPUT;
+  if (mode === 'arcade') {
+    const pair = playerInputs();
+    in1 = pair[0];
+    in2 = aiInput(fightAI, fight.f2, fight.f1);
+  } else if (mode === 'versus') {
+    const pair = playerInputs();
+    in1 = pair[0];
+    in2 = pair[1];
+  } else {
+    const pair = demoInputs(demoDriver, fight);
+    in1 = pair[0];
+    in2 = pair[1];
+    if (anyKeyPressed()) {
+      screen = 'title';
+      setStatus('EMBERFIST. Choose a mode.');
+      return;
+    }
+  }
+  const events = stepFight(fight, in1, in2);
+  handleFightEvents(events);
+  if (fight.phase === 'matchEnd') onMatchEnd();
 }
 
 function onMatchEnd() {
-  const fight = game.fight;
-  const p1Won = fight.matchWinner === 0;
-  stopMusic();
-  if (p1Won) sfx.win(); else sfx.ko();
-  if (game.mode === 'arcade') {
-    if (p1Won) {
-      const coins = stageCoins(game.stageIndex, fight.f1);
-      game.meta.coins += coins;
-      if (game.stageIndex === LADDER.length - 1) {
-        game.meta.wins += 1;
-        saveMeta(game.meta);
-        game.end = {
-          won: true, ladderComplete: true, stageIndex: game.stageIndex,
-          winnerName: fight.f1.def.name,
-          rows: [
-            `Coins earned this stage: +${coins}  ·  total ${game.meta.coins}`,
-            'Ladder wins: ' + game.meta.wins,
-            'You unlocked nothing new — you beat the whole ladder. Play versus to spend the coins.',
-          ],
-        };
-      } else {
-        saveMeta(game.meta);
-        const choices = rollUpgrades(game.rand, game.upgradesOwned);
-        game.upgrade = {
-          choices, selected: 1, coinsEarned: coins, meta: game.meta,
-          stageIndex: game.stageIndex,
-          nextName: LADDER[game.stageIndex + 1].name,
-        };
-        game.screen = 'upgrade';
-        sfx.coin();
-        return;
-      }
-    } else {
-      game.end = {
-        won: false, stageIndex: game.stageIndex,
-        loserName: fight.f1.def.name,
-        detail: `${fight.f2.def.name} stops your ladder at stage ${game.stageIndex + 1}`,
-        rows: [
-          `You reached stage ${game.stageIndex + 1} of 5 — ${LADDER[game.stageIndex].name}`,
-          `Coins banked so far: ${game.meta.coins}`,
-          'Tip: spend coins in the Dojo to unlock RONIN or VOLT, then climb again.',
-        ],
-      };
-    }
-  } else if (game.mode === 'versus') {
-    const coins = p1Won ? 20 : 10;
-    game.meta.coins += coins;
-    if (p1Won) game.meta.wins += 1;
-    saveMeta(game.meta);
-    game.end = {
-      won: p1Won, stageIndex: game.stageIndex,
-      winnerName: p1Won ? fight.f1.def.name : fight.f2.def.name,
-      loserName: p1Won ? fight.f2.def.name : fight.f1.def.name,
-      score: `${Math.max(fight.f1.wins, fight.f2.wins)} rounds to ${Math.min(fight.f1.wins, fight.f2.wins)}`,
-      detail: p1Won ? 'P1 takes the match' : 'P2 takes the match',
-      rows: [
-        `Coins earned: +${coins}  ·  total ${game.meta.coins}`,
-        `Match score: ${fight.f1.wins} – ${fight.f2.wins}`,
-        'Rematch with the same fighters, or pick a new match-up on the select screen.',
-      ],
-    };
-  } else {
-    // Demo ends: back to the title.
-    game.screen = 'title';
+  const winner = fight.matchWinner;
+  if (mode === 'demo') {
+    screen = 'win';
+    setStatus(`${winner === 0 ? fight.f1.def.name : fight.f2.def.name} wins the demo.`);
     return;
   }
-  game.screen = 'end';
-}
-
-function stepTitle() {
-  const click = consumeClick();
-  if (wasPressed('Digit1') || wasPressed('Enter') || (click && click.y >= 296 && click.y < 346)) startArcade();
-  else if (wasPressed('Digit2') || (click && click.y >= 358 && click.y < 408)) startVersus();
-  else if (wasPressed('Digit3') || (click && click.y >= 420 && click.y < 470)) {
-    game.screen = 'dojo';
-    game.dojoSelected = 0;
-    sfx.select();
-  } else if (wasPressed('Digit4') || (click && click.y >= 482 && click.y < 532)) beginDemo();
-  if (wasPressed('KeyM')) toggleMute();
-}
-
-function moveCursor(sel, player, dir) {
-  const n = sel.fighters.length;
-  if (player === 1) sel.p1 = (sel.p1 + dir + n) % n;
-  else sel.p2 = (sel.p2 + dir + n) % n;
-}
-
-function stepSelect() {
-  const sel = game.select;
-  const click = consumeClick();
-  if (wasPressed('Escape')) { game.screen = 'title'; return; }
-  if (sel.mode === 'versus') {
-    if (wasPressed('KeyA')) moveCursor(sel, 1, -1);
-    if (wasPressed('KeyD')) moveCursor(sel, 1, 1);
-    if (wasPressed('ArrowLeft')) moveCursor(sel, 2, -1);
-    if (wasPressed('ArrowRight')) moveCursor(sel, 2, 1);
-  } else {
-    if (wasPressed('KeyA') || wasPressed('ArrowLeft')) moveCursor(sel, 1, -1);
-    if (wasPressed('KeyD') || wasPressed('ArrowRight')) moveCursor(sel, 1, 1);
+  if (mode === 'versus') {
+    screen = 'win';
+    sfx('win');
+    setStatus(`${winner === 0 ? picked1.name : picked2.name} wins the match.`);
+    return;
   }
-  if (click) {
-    // Click a card to move P1's cursor there.
-    const col = Math.floor((click.x - 110) / 280);
-    const row = Math.floor((click.y - 130) / 250);
-    if (col >= 0 && col < 4 && row >= 0 && row < 2) {
-      const idx = row * 4 + col;
-      if (idx < sel.fighters.length) sel.p1 = idx;
-    }
+  if (winner !== 0) {
+    screen = 'gameover';
+    setStatus(`Defeated on stage ${stageIndex + 1}.`);
+    return;
   }
-  const p1def = sel.fighters[sel.p1];
-  const locked = p1def.locked && !game.meta.unlocked.has(p1def.id);
-  if ((wasPressed('KeyF') || wasPressed('KeyK') || wasPressed('Enter')) && !locked) {
-    if (sel.mode === 'versus' && sel.p1 === sel.p2) {
-      // Versus needs two different fighters.
-      sel.p2 = (sel.p2 + 1) % sel.fighters.length;
-    }
-    beginFight();
+  const earned = stageCoins(stageIndex, fight.f1);
+  meta.coins += earned;
+  coinsEarned += earned;
+  saveMeta(meta);
+  sfx('coin');
+  if (stageIndex >= LADDER.length - 1) {
+    meta.wins += 1;
+    saveMeta(meta);
+    sfx('win');
+    screen = 'win';
+    setStatus('Ladder complete. You are the Ember Champion.');
+    return;
   }
+  upgradeOffers = rollUpgrades(mulberry32((Date.now() % 2147483647) || 7), ownedUpgrades);
+  upgradeSelected = 0;
+  screen = 'upgrade';
+  setStatus(`Stage clear. ${earned} coins. Choose 1 upgrade.`);
 }
 
-function stepUpgrade() {
-  const upg = game.upgrade;
-  const click = consumeClick();
-  if (wasPressed('ArrowLeft')) upg.selected = (upg.selected + 2) % 3;
-  if (wasPressed('ArrowRight')) upg.selected = (upg.selected + 1) % 3;
+function updateUpgrade(click) {
+  if (wasPressed('KeyA') || wasPressed('ArrowLeft')) upgradeSelected = (upgradeSelected + 2) % 3;
+  if (wasPressed('KeyD') || wasPressed('ArrowRight')) upgradeSelected = (upgradeSelected + 1) % 3;
   let pick = -1;
   if (wasPressed('Digit1')) pick = 0;
   if (wasPressed('Digit2')) pick = 1;
   if (wasPressed('Digit3')) pick = 2;
-  if (click && click.y >= 260 && click.y < 500) {
-    pick = Math.floor((click.x - 190) / 310);
-    if (pick < 0 || pick > 2) pick = -1;
+  if (wasPressed('Enter')) pick = upgradeSelected;
+  if (click) {
+    for (let i = 0; i < 3; i += 1) {
+      if (inBox(click, UPGRADE_CARDS, i, false)) pick = i;
+    }
   }
-  if (pick >= 0) {
-    const chosen = upg.choices[pick];
-    game.upgradesOwned.push(chosen.id);
-    sfx.select();
-    game.stageIndex += 1;
-    openSelectForNextStage();
-  }
+  if (pick < 0 || !upgradeOffers[pick]) return;
+  ownedUpgrades.push(upgradeOffers[pick].id);
+  sfx('select');
+  stageIndex += 1;
+  startStage();
 }
 
-function openSelectForNextStage() {
-  // Keep the same fighter for the next stage; only the opponent changes.
-  const keepIdx = Math.max(0, FIGHTERS.findIndex((f) => f.id === game.fight.f1.def.id));
-  game.select = { fighters: FIGHTERS, p1: keepIdx, p2: 1, mode: 'arcade', confirmed: true };
-  // Skip re-picking: go straight into the next fight with the same fighter.
-  game.select.p1 = keepIdx;
-  beginFight();
-}
-
-function stepDojo() {
-  const offers = dojoOffers(game.meta);
-  const click = consumeClick();
-  if (wasPressed('Escape')) { game.screen = 'title'; return; }
-  if (wasPressed('ArrowUp')) game.dojoSelected = (game.dojoSelected + offers.length - 1) % offers.length;
-  if (wasPressed('ArrowDown')) game.dojoSelected = (game.dojoSelected + 1) % offers.length;
-  // Buy the selected offer: B always works; a card click buys it on desktop.
-  if (wasPressed('KeyB')) {
-    const offer = offers[game.dojoSelected];
-    if (buyUnlock(game.meta, offer.fighter)) {
-      sfx.win();
-      game.meta = loadMeta();
-    }
-  } else if (click && canvas.height <= canvas.width && click.y >= 250 && click.y < 510) {
-    const offer = offers[game.dojoSelected];
-    if (buyUnlock(game.meta, offer.fighter)) {
-      sfx.win();
-      game.meta = loadMeta();
+function updateDojo(click) {
+  if (wasPressed('Escape') || wasPressed('Enter')) {
+    screen = 'title';
+    return;
+  }
+  const offers = dojoOffers(meta);
+  let buy = -1;
+  if (wasPressed('Digit1')) buy = 0;
+  if (wasPressed('Digit2')) buy = 1;
+  if (click) {
+    for (let i = 0; i < offers.length; i += 1) {
+      if (inBox(click, DOJO_CARDS, i, false)) buy = i;
     }
   }
-  // Phone layout (portrait canvas only): the bottom tab bar navigates, and
-  // tapping a card selects it while tapping its BUY chip buys that offer.
-  if (click && canvas.height > canvas.width) {
-    const tabH = 130;
-    if (click.y >= canvas.height - tabH) {
-      const tab = Math.floor(click.x / (canvas.width / 5));
-      if (tab === 0) game.screen = 'title';
-      else if (tab === 1) startArcade();
-      else if (tab === 2) startVersus();
-      else if (tab === 4) beginDemo();
-      return;
-    }
-    for (let i = 0; i < offers.length; i++) {
-      const y = 250 + i * 250;
-      if (click.y >= y && click.y < y + 220) {
-        game.dojoSelected = i;
-        if (click.x >= 500 && click.x <= 680 && !offers[i].owned && offers[i].affordable) {
-          if (buyUnlock(game.meta, offers[i].fighter)) {
-            sfx.win();
-            game.meta = loadMeta();
-          }
-        }
-        return;
-      }
-    }
-  }
-}
-
-function stepEnd() {
-  const click = consumeClick();
-  if (wasPressed('KeyR') || (click && click.y >= 520 && click.y < 600)) {
-    if (game.mode === 'arcade' && !game.end.won && game.end.ladderComplete !== true) {
-      startArcade();
-    } else if (game.mode === 'versus') {
-      beginFight();
-    } else {
-      game.screen = 'title';
-    }
-  } else if (wasPressed('KeyT') || wasPressed('Escape')) {
-    game.screen = 'title';
-  }
-}
-
-function stepFightScreen() {
-  const fight = game.fight;
-  let in1;
-  let in2;
-  if (game.mode === 'demo') {
-    [in1, in2] = demoInputs(game.driver, fight);
-    if (anyKeyPressed() || consumeClick()) {
-      game.screen = 'title';
-      stopMusic();
-      return;
-    }
-  } else if (game.mode === 'arcade') {
-    [in1] = playerInputs();
-    in2 = aiInput(game.ai, fight.f2, fight.f1);
+  if (buy < 0) return;
+  const ok = buyUnlock(meta, offers[buy].fighter);
+  if (ok) {
+    sfx('coin');
+    setStatus(`${offers[buy].name} unlocked.`);
   } else {
-    [in1, in2] = playerInputs();
+    sfx('deny');
+    setStatus(`Not enough coins for ${offers[buy].name}.`);
   }
-  const events = stepFight(fight, in1, in2);
-  for (const ev of events) {
-    if (ev.type === 'hit') sfx.jab();
-    else if (ev.type === 'block') sfx.block();
-    else if (ev.type === 'ko') sfx.ko();
-    else if (ev.type === 'super' || ev.type === 'projectile') sfx.special();
-    else if (ev.type === 'heavyhit') sfx.heavy();
-  }
-  if (fight.phase === 'intro' && fight.phaseT === 45) sfx.round();
-  if (fight.phase === 'matchEnd' && fight.phaseT === 1) onMatchEnd();
-  if (wasPressed('KeyM')) toggleMute();
 }
 
-function step() {
-  game.frame += 1;
-  const t = game.frame;
-  fitCanvasForScreen();
-  if (game.screen === 'title') stepTitle();
-  else if (game.screen === 'select') stepSelect();
-  else if (game.screen === 'fight') stepFightScreen();
-  else if (game.screen === 'upgrade') stepUpgrade();
-  else if (game.screen === 'dojo') stepDojo();
-  else if (game.screen === 'end') stepEnd();
-
-  // Draw.
-  ctx.clearRect(0, 0, canvas.width, canvas.height);
-  if (game.screen === 'title') drawTitle(ctx, game.meta, t);
-  else if (game.screen === 'select') drawSelect(ctx, game.select, game.meta, t);
-  else if (game.screen === 'fight' && game.fight) {
-    drawFight(ctx, game.fight, labelForFight(), t, {
-      mode: game.mode, coins: game.meta.coins, upgrades: game.upgradesOwned.length,
-    });
+function updateWin() {
+  if (wasPressed('Enter') || wasPressed('Space')) {
+    if (mode === 'demo') startDemo();
+    else screen = 'title';
   }
-  else if (game.screen === 'upgrade') drawUpgrade(ctx, game.upgrade, t);
-  else if (game.screen === 'dojo') drawDojo(ctx, game.meta, dojoOffers(game.meta), game.dojoSelected, t);
-  else if (game.screen === 'end' && game.end) drawMatchEnd(ctx, game.end, t);
+}
 
-  const label = {
-    title: 'EMBERFIST — press 1 for Arcade, 2 for Versus, 3 for Dojo, 4 for Demo',
-    select: 'Select your fighter',
-    fight: game.fight ? `${game.fight.f1.def.name} vs ${game.fight.f2.def.name}` : '',
-    upgrade: 'Stage clear — choose an upgrade',
-    dojo: 'The Dojo — permanent unlocks',
-    end: 'Match over',
-  }[game.screen] || '';
-  statusEl.textContent = label;
-  endFrame();
+function updateGameOver() {
+  if (wasPressed('Enter')) startStage();
+  if (wasPressed('Escape')) screen = 'title';
+}
+
+function update() {
+  if (wasPressed('KeyM')) setMuted(!isMuted());
+  const click = consumeClick();
+  if (screen === 'title') updateTitle(click);
+  else if (screen === 'select') updateSelect(click);
+  else if (screen === 'fight') updateFight();
+  else if (screen === 'upgrade') updateUpgrade(click);
+  else if (screen === 'win') updateWin();
+  else if (screen === 'dojo') updateDojo(click);
+  else if (screen === 'gameover') updateGameOver();
+}
+
+function buildView() {
+  const base = { screen, t, meta, paused };
+  if (screen === 'fight') {
+    const stage = mode === 'arcade'
+      ? { ...currentStage(), sub: LADDER[stageIndex].sub }
+      : currentStage();
+    return { ...base, fight, stage, stageIndex, mode };
+  }
+  if (screen === 'select') {
+    return { ...base, mode, cursor1, cursor2, picking, picked1, unlocked: meta.unlocked };
+  }
+  if (screen === 'upgrade') {
+    return { ...base, stageIndex, coinsEarned, offers: upgradeOffers, selected: upgradeSelected, owned: ownedUpgrades };
+  }
+  if (screen === 'win') {
+    const winnerName = fight ? (fight.matchWinner === 0 ? fight.f1.def.name : fight.f2.def.name) : '';
+    const score = fight ? `${fight.f1.wins}-${fight.f2.wins}` : '';
+    return { ...base, mode, winnerName, score, coinsEarned };
+  }
+  if (screen === 'dojo') {
+    return { ...base, offers: dojoOffers(meta), portrait: false };
+  }
+  if (screen === 'gameover') {
+    return { ...base, stageName: LADDER[stageIndex].name, coinsEarned };
+  }
+  return { ...base, menuItems: MENU_ITEMS, menuIndex };
+}
+
+// Screenshot scenes (?shot=) render one staged frame and announce
+// readiness; the live game below runs only without the query.
+let shotView = null;
+if (params.has('shot')) {
+  shotView = shotScene(params.get('shot'), params.get('seed') || '1');
+  if (params.get('shot') === 'dojo-phone') {
+    canvas.width = 720;
+    canvas.height = 1280;
+  }
 }
 
 attachInput(canvas);
-window.addEventListener('pointerdown', unlockAudio, { once: true });
-window.addEventListener('keydown', unlockAudio, { once: true });
+setStatus('EMBERFIST. Choose a mode.');
 
-if (SHOT) {
-  // Deterministic screenshot scene: stage it, draw once, signal readiness.
-  stageShot(SHOT, game, SEED);
-  step();
-  window.__shotReady = true;
-} else {
-  let last = performance.now();
-  let acc = 0;
-  function loop(now) {
-    acc += now - last;
-    last = now;
-    let n = 0;
-    while (acc >= 1000 / 60 && n < 4) {
-      step();
-      acc -= 1000 / 60;
-      n += 1;
-    }
-    if (n === 4) acc = 0;
-    requestAnimationFrame(loop);
+function frame() {
+  requestAnimationFrame(frame);
+  t += 1;
+  if (shotView) {
+    shotView.t = t;
+    render(ctx, shotView);
+    if (!window.__shotReady) window.__shotReady = true;
+    endFrame();
+    return;
   }
-  requestAnimationFrame(loop);
+  update();
+  render(ctx, buildView());
+  endFrame();
 }
+requestAnimationFrame(frame);

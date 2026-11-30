@@ -1,485 +1,558 @@
-// EMBERFIST — combat: fighter physics, hitboxes, blocking, meter, rounds.
-// One job: the fight simulation. No drawing, no input devices, no AI here.
-import { ARENA_LEFT, ARENA_RIGHT, FLOOR_Y, ROUND_TIME, ROUNDS_TO_WIN, STEP } from './config.js';
+// EMBERFIST — combat: the fight itself.
+// One job: turn two fighters and two sets of inputs into a match —
+// walking, jumping, blocking, hits, combos, meter, specials and rounds.
+import {
+  ARENA_LEFT,
+  ARENA_RIGHT,
+  FLOOR_Y,
+  ROUND_TIME,
+  ROUNDS_TO_WIN,
+  STEP,
+} from './config.js';
+import {
+  mulberry32,
+} from './random.js';
 
 const GRAVITY = 0.55;
-const BODY_W = 64;
-const BODY_H = 128;
+const BODY_GAP = 54; // closest two fighters may stand, centre to centre
 
-/** Move table, scaled by the fighter's own stats. */
-export function moveTable(def, mods) {
-  const p = def.power * mods.dmgMul;
-  return {
-    jab: {
-      kind: 'jab', startup: 5, active: 4, recovery: 9,
-      range: 62 * def.range * mods.rangeMul, damage: Math.round(6 * p),
-      knockback: 3, stun: 12, meter: 8,
-    },
-    heavy: {
-      kind: 'heavy', startup: 11, active: 5, recovery: 17,
-      range: 84 * def.range * mods.rangeMul, damage: Math.round(12 * p * mods.heavyMul),
-      knockback: 7, stun: 18, meter: 13,
-    },
-    special: {
-      kind: 'special', startup: 14, active: 6, recovery: 22,
-      range: specialRange(def), damage: Math.round(def.special.damage * p),
-      knockback: 10, stun: 24, meter: 16, cost: 50,
-    },
-  };
-}
-
-function specialRange(def) {
-  switch (def.special.kind) {
-    case 'projectile': case 'bolt': return 0; // the projectile carries the range
-    case 'spin': return 110 * def.range;
-    case 'dash': return 130 * def.range;
-    default: return 95 * def.range;
+// A move's timing: frames of startup before it can connect, frames it
+// stays live, frames you are stuck afterwards, plus what it does.
+function normalStats(kind) {
+  if (kind === 'heavy') {
+    return { startup: 12, active: 5, recovery: 17, range: 134, damage: 12, stun: 19, push: 6 };
   }
+  return { startup: 5, active: 4, recovery: 9, range: 118, damage: 6, stun: 13, push: 2.5 };
 }
 
-/** Fold an upgrade id list into numeric modifiers. */
+// Each signature special has its own shape: projectiles fly, dashes
+// lunge, uppercuts launch, spins linger, teleports reappear behind.
+function specialStats(specKind, spec) {
+  const base = { damage: spec.damage };
+  if (specKind === 'bolt') {
+    return { ...base, startup: 12, active: 2, recovery: 18, range: 0, stun: 15, push: 5 };
+  }
+  if (specKind === 'dash') {
+    return { ...base, startup: 10, active: 12, recovery: 16, range: 150, stun: 20, push: 8 };
+  }
+  if (specKind === 'uppercut') {
+    return { ...base, startup: 12, active: 8, recovery: 22, range: 125, stun: 22, push: 6, launch: true };
+  }
+  if (specKind === 'spin') {
+    return { ...base, startup: 16, active: 16, recovery: 20, range: 140, stun: 20, push: 7 };
+  }
+  if (specKind === 'teleport') {
+    return { ...base, startup: 8, active: 12, recovery: 18, range: 120, stun: 20, push: 7 };
+  }
+  return { ...base, startup: 14, active: 2, recovery: 20, range: 0, stun: 16, push: 5 };
+}
+
+/** Turn a list of owned upgrade ids into the multipliers a fighter runs on. */
 export function modsFromUpgrades(ids) {
-  const m = {
-    dmgMul: 1, speedMul: 1, dmgTakenMul: 1, meterMul: 1, rangeMul: 1,
-    heavyMul: 1, stunMul: 1, maxHpBonus: 0, startMeter: 0,
-    vampire: 0, phoenix: false, counter: 0,
+  const owned = new Set(ids || []);
+  const mods = {
+    dmgMul: 1,
+    speedMul: 1,
+    dmgTakenMul: 1,
+    rangeMul: 1,
+    meterGainMul: 1,
+    heavyMul: 1,
+    stunMul: 1,
+    maxHpBonus: 0,
+    healOnHit: 0,
+    startMeter: 0,
+    phoenix: false,
+    counterDmg: 0,
   };
-  for (const id of ids) {
-    if (id === 'power') m.dmgMul *= 1.15;
-    else if (id === 'swift') m.speedMul *= 1.12;
-    else if (id === 'iron') m.dmgTakenMul *= 0.85;
-    else if (id === 'vampire') m.vampire += 4;
-    else if (id === 'surge') m.meterMul *= 1.5;
-    else if (id === 'reach') m.rangeMul *= 1.2;
-    else if (id === 'phoenix') m.phoenix = true;
-    else if (id === 'heavy') m.heavyMul *= 1.25;
-    else if (id === 'recover') m.stunMul *= 0.7;
-    else if (id === 'charge') m.startMeter = 50;
-    else if (id === 'blood') m.maxHpBonus += 25;
-    else if (id === 'counter') m.counter += 6;
-  }
-  return m;
+  if (owned.has('power')) mods.dmgMul *= 1.15;
+  if (owned.has('swift')) mods.speedMul *= 1.12;
+  if (owned.has('iron')) mods.dmgTakenMul *= 0.85;
+  if (owned.has('vampire')) mods.healOnHit = 4;
+  if (owned.has('surge')) mods.meterGainMul *= 1.5;
+  if (owned.has('reach')) mods.rangeMul *= 1.2;
+  if (owned.has('phoenix')) mods.phoenix = true;
+  if (owned.has('heavy')) mods.heavyMul *= 1.25;
+  if (owned.has('recover')) mods.stunMul *= 0.7;
+  if (owned.has('charge')) mods.startMeter = 50;
+  if (owned.has('blood')) mods.maxHpBonus = 25;
+  if (owned.has('counter')) mods.counterDmg = 6;
+  return mods;
 }
 
-export function createFighter(def, x, facing, upgradeIds) {
-  const mods = modsFromUpgrades(upgradeIds || []);
+function makeFighter(def, mods, x, facing) {
   const maxHp = def.hp + mods.maxHpBonus;
   return {
-    def, mods, x, y: FLOOR_Y, vx: 0, vy: 0, facing,
-    hp: maxHp, maxHp, meter: mods.startMeter,
-    state: 'idle', stateT: 0, attack: null, blocking: false,
-    onGround: true, wins: 0, combo: 0, comboTimer: 0,
-    phoenixUsed: false, flashT: 0, walkPhase: 0, superActive: false,
+    def,
+    mods,
+    x,
+    y: FLOOR_Y,
+    vx: 0,
+    vy: 0,
+    facing,
+    hp: maxHp,
+    maxHp,
+    ghostHp: maxHp,
+    meter: mods.startMeter,
+    state: 'idle',
+    stateT: 0,
+    stunT: 0,
+    attack: null,
+    wins: 0,
+    combo: 0,
+    comboT: 0,
+    blocking: false,
+    onGround: true,
+    phoenixUsed: false,
+    walkPhase: 0,
+    flashT: 0,
   };
 }
 
-export function createFight(p1def, p2def, opts = {}) {
-  const f1 = createFighter(p1def, 420, 1, opts.p1Upgrades || []);
-  const f2 = createFighter(p2def, 860, -1, opts.p2Upgrades || []);
-  return {
-    f1, f2, round: 1, phase: 'intro', phaseT: 0,
-    timerFrames: ROUND_TIME * 60, hitstop: 0, shake: 0,
-    projectiles: [], particles: [], roundWinner: -1, matchWinner: -1,
-    banner: '', bannerSub: '', events: [], seed: opts.seed || 1,
-    stageIndex: opts.stageIndex || 0, isBoss: !!p2def.boss,
+/** A fresh match: two fighters, round 1, intro banner counting down. */
+export function createFight(def1, def2, opts = {}) {
+  const fight = {
+    f1: makeFighter(def1, modsFromUpgrades(opts.p1Upgrades), 420, 1),
+    f2: makeFighter(def2, modsFromUpgrades(opts.p2Upgrades), 860, -1),
+    phase: 'intro',
+    round: 1,
+    timeLeft: ROUND_TIME,
+    matchWinner: -1,
+    roundWinner: -1,
+    roundEndHow: '',
+    hitstop: 0,
+    shake: 0,
+    projectiles: [],
+    fx: [],
+    rand: mulberry32(opts.seed === undefined ? 1234 : opts.seed),
+    introT: 0,
+    roundEndT: 0,
   };
+  return fight;
 }
 
-function addParticles(fight, x, y, color, n, speed) {
-  for (let i = 0; i < n; i += 1) {
-    const a = Math.random() * Math.PI * 2;
-    const s = (0.3 + Math.random() * 0.7) * speed;
-    fight.particles.push({
-      x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s - 1,
-      life: 14 + Math.random() * 14, maxLife: 28, color,
-      size: 2 + Math.random() * 4,
-    });
-  }
+function resetPositions(fight) {
+  const place = (f, x, facing) => {
+    f.x = x;
+    f.y = FLOOR_Y;
+    f.vx = 0;
+    f.vy = 0;
+    f.facing = facing;
+    f.hp = f.maxHp;
+    f.ghostHp = f.maxHp;
+    f.meter = f.mods.startMeter;
+    f.state = 'idle';
+    f.stateT = 0;
+    f.attack = null;
+    f.combo = 0;
+    f.comboT = 0;
+    f.blocking = false;
+    f.onGround = true;
+    f.flashT = 0;
+  };
+  place(fight.f1, 420, 1);
+  place(fight.f2, 860, -1);
+  fight.projectiles = [];
+  fight.fx = [];
+  fight.timeLeft = ROUND_TIME;
+  fight.hitstop = 0;
+  fight.shake = 0;
 }
 
-function bodyRect(f) {
-  return { x: f.x - BODY_W / 2, y: f.y - BODY_H, w: BODY_W, h: BODY_H };
+function endRound(fight, winnerIdx, how) {
+  const winner = winnerIdx === 0 ? fight.f1 : fight.f2;
+  winner.wins += 1;
+  fight.roundWinner = winnerIdx;
+  fight.roundEndHow = how;
+  fight.phase = 'roundEnd';
+  fight.roundEndT = 0;
 }
 
-function rectsOverlap(a, b) {
-  return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+function addFx(fight, kind, x, y, extra = {}) {
+  if (fight.fx.length > 40) fight.fx.shift();
+  fight.fx.push({ kind, x, y, t: 0, life: 14, ...extra });
 }
 
-function attackRect(f, move) {
-  const front = f.x + (f.facing * BODY_W) / 2;
-  const x0 = f.facing === 1 ? front : front - move.range;
-  return { x: x0, y: f.y - 118, w: move.range, h: 96 };
-}
-
-function startAttack(f, kind, fight) {
-  const moves = moveTable(f.def, f.mods);
-  const move = moves[kind];
-  if (!move) return false;
-  if (kind === 'special') {
-    const superMode = f.meter >= 100;
-    const cost = superMode ? 100 : 50;
-    if (f.meter < cost) return false;
-    f.meter -= cost;
-    f.superActive = superMode;
-    if (superMode) {
-      fight.shake = Math.max(fight.shake, 8);
-      addParticles(fight, f.x, f.y - 70, '#ffe93a', 24, 7);
-      fight.events.push({ type: 'super', fighter: f });
+// A hit lands. Blocking turns it into chip damage and a shove; a clean
+// hit deals full damage, builds meter, counts the combo and may end
+// the round — unless the Phoenix Charm answers instead.
+function resolveHit(fight, att, foe, rawDamage, opts, attIdx, foeIdx) {
+  const events = [];
+  if (foe.state === 'ko' || foe.hp <= 0) return events;
+  const toward = foe.x >= att.x ? 1 : -1;
+  const facingFoe = (att.x - foe.x) * foe.facing > 0;
+  if (foe.state === 'block' && foe.blocking && foe.onGround && facingFoe) {
+    const chip = Math.max(1, Math.round(rawDamage * 0.1));
+    foe.hp -= chip;
+    foe.state = 'blockstun';
+    foe.stateT = 0;
+    foe.stunT = 11;
+    foe.vx = toward * 4;
+    att.meter = Math.min(100, att.meter + chip * 0.5);
+    if (foe.mods.counterDmg > 0) {
+      att.hp = Math.max(1, att.hp - foe.mods.counterDmg);
+      addFx(fight, 'counter', att.x, att.y - 80, { life: 12 });
     }
+    addFx(fight, 'block', foe.x - foe.facing * 26, foe.y - 78, { life: 10 });
+    events.push({ type: 'block', attacker: attIdx, defender: foeIdx, damage: chip, x: foe.x, y: foe.y - 78 });
+    if (foe.hp <= 0) {
+      // Chip damage can finish a round too.
+      foe.hp = 0;
+      foe.state = 'ko';
+      settleKnockout(fight, attIdx, foeIdx, events);
+    }
+    return events;
   }
-  f.attack = { move, t: 0, hasHit: false, kind };
+
+  const jitter = 0.92 + fight.rand() * 0.16;
+  let dmg = rawDamage * jitter * att.def.power * att.mods.dmgMul * foe.mods.dmgTakenMul;
+  if (opts.heavy) dmg *= att.mods.heavyMul;
+  if (opts.super) dmg *= 1.5;
+  dmg = Math.max(1, Math.round(dmg));
+  foe.hp -= dmg;
+  foe.flashT = 6;
+  foe.state = 'hit';
+  foe.stateT = 0;
+  foe.stunT = Math.max(6, Math.round(opts.stun * foe.mods.stunMul));
+  foe.vx = toward * opts.push;
+  if (opts.launch) {
+    foe.vy = -8.5;
+    foe.onGround = false;
+  }
+  att.meter = Math.min(100, att.meter + dmg * 0.9 * att.mods.meterGainMul);
+  foe.meter = Math.min(100, foe.meter + dmg * 0.45 * foe.mods.meterGainMul);
+  if (att.mods.healOnHit > 0) att.hp = Math.min(att.maxHp, att.hp + att.mods.healOnHit);
+  att.combo += 1;
+  att.comboT = 90;
+  foe.combo = 0;
+  foe.comboT = 0;
+  fight.hitstop = opts.super ? 7 : (opts.heavy ? 5 : 3);
+  fight.shake = Math.min(9, 2 + dmg * 0.25);
+  const hx = foe.x - foe.facing * 22;
+  const hy = foe.y - 82;
+  addFx(fight, 'spark', hx, hy, { life: 14, size: opts.super ? 3 : 2 });
+  if (opts.super) addFx(fight, 'ring', hx, hy, { life: 20 });
+  events.push({
+    type: 'hit', attacker: attIdx, defender: foeIdx, damage: dmg,
+    combo: att.combo, x: hx, y: hy, super: !!opts.super,
+  });
+
+  if (foe.hp <= 0 && foe.mods.phoenix && !foe.phoenixUsed) {
+    foe.phoenixUsed = true;
+    foe.hp = 30;
+    foe.state = 'hit';
+    foe.stateT = 0;
+    foe.stunT = 20;
+    addFx(fight, 'phoenix', foe.x, foe.y - 60, { life: 26 });
+    events.push({ type: 'phoenix', fighter: foeIdx });
+    return events;
+  }
+  if (foe.hp <= 0) {
+    foe.hp = 0;
+    foe.state = 'ko';
+    foe.stateT = 0;
+    addFx(fight, 'burst', foe.x, foe.y - 70, { life: 24 });
+    settleKnockout(fight, attIdx, foeIdx, events);
+  }
+  return events;
+}
+
+// A knockout settles the round — unless the winner fell in the same
+// exchange (a projectile fired before dying, a trade of finishing
+// blows). Then it is a draw: the win already handed out is taken
+// back, and the round is fought again from the start.
+function settleKnockout(fight, attIdx, foeIdx, events) {
+  const att = attIdx === 0 ? fight.f1 : fight.f2;
+  if (att.hp <= 0) {
+    if (fight.phase === 'roundEnd' && fight.roundWinner !== -1) {
+      const prev = fight.roundWinner === 0 ? fight.f1 : fight.f2;
+      prev.wins -= 1;
+    }
+    fight.roundWinner = -1;
+    resetPositions(fight);
+    fight.phase = 'intro';
+    fight.introT = 0;
+    events.push({ type: 'draw', winner: -1 });
+    return;
+  }
+  events.push({ type: 'ko', winner: attIdx, loser: foeIdx });
+  endRound(fight, attIdx, 'ko');
+}
+
+function inMeleeRange(f, foe, move, highArc) {
+  const gap = (foe.x - f.x) * f.facing;
+  const vertical = Math.abs(foe.y - f.y);
+  // A foe knocked into the air cannot be juggled by grounded normals:
+  // the launch is a reset, not a free combo. Only an uppercut, thrown
+  // as an anti-air, reaches someone off the ground.
+  if (!foe.onGround && !highArc) return false;
+  return gap > -24 && gap <= move.range * f.mods.rangeMul && vertical < (highArc ? 150 : 95);
+}
+
+function startAttack(fight, f, kind, foe, idx, events) {
+  let move;
+  let specKind = null;
+  let isSuper = false;
+  if (kind === 'jab') {
+    move = normalStats('jab');
+  } else if (kind === 'heavy') {
+    move = normalStats('heavy');
+  } else {
+    specKind = f.def.special.kind;
+    isSuper = f.meter >= 100;
+    f.meter -= isSuper ? 100 : 50;
+    move = specialStats(specKind, f.def.special);
+  }
+  f.attack = { kind, move, t: 0, hasHit: false, specKind, super: isSuper };
   f.state = 'attack';
   f.stateT = 0;
   f.vx = 0;
-  return true;
+  if (kind === 'special') {
+    events.push({ type: 'special', fighter: idx, kind: specKind, super: isSuper });
+    addFx(fight, 'super', f.x, f.y - 80, { life: 12 });
+  }
 }
 
-function resolveHit(fight, attacker, defender, move) {
-  const atkRect = attackRect(attacker, move);
-  if (!rectsOverlap(atkRect, bodyRect(defender))) return false;
-  const isBlocking = defender.blocking && defender.onGround
-    && defender.state !== 'hit' && defender.state !== 'ko'
-    && Math.sign(attacker.x - defender.x) === defender.facing;
-  let damage = move.damage * (attacker.superActive ? 1.6 : 1);
-  damage = Math.round(damage);
-  if (isBlocking) {
-    const chip = Math.max(1, Math.round(damage * 0.1));
-    defender.hp = Math.max(1, defender.hp - chip);
-    defender.state = 'blockstun';
-    defender.stateT = 0;
-    defender.vx = defender.facing * -2;
-    defender.meter = Math.min(100, defender.meter + 4);
-    attacker.meter = Math.min(100, attacker.meter + move.meter * 0.5);
-    addParticles(fight, defender.x - defender.facing * 30, defender.y - 70, '#7fd4ff', 10, 4);
-    fight.events.push({ type: 'block', defender });
-    if (defender.mods.counter > 0) {
-      attacker.hp = Math.max(1, attacker.hp - defender.mods.counter);
-      addParticles(fight, attacker.x, attacker.y - 70, '#ff9d00', 6, 3);
-    }
-    return true;
-  }
-  defender.hp -= damage;
-  defender.state = 'hit';
-  defender.stateT = 0;
-  defender.vx = attacker.facing * move.knockback;
-  defender.flashT = 6;
-  attacker.combo += 1;
-  attacker.comboTimer = 60;
-  attacker.meter = Math.min(100, attacker.meter + move.meter * attacker.mods.meterMul);
-  defender.meter = Math.min(100, defender.meter + move.meter * 0.4);
-  if (attacker.mods.vampire > 0) {
-    attacker.hp = Math.min(attacker.maxHp, attacker.hp + attacker.mods.vampire);
-  }
-  fight.hitstop = move.kind === 'special' ? 6 : 4;
-  fight.shake = Math.max(fight.shake, move.kind === 'special' ? 7 : 4);
-  const hy = defender.y - 70;
-  const hx = defender.x - defender.facing * 20;
-  addParticles(fight, hx, hy, '#ffd23a', 16, 6);
-  addParticles(fight, hx, hy, attacker.def.color, 10, 5);
-  if (move.kind === 'special' && move.damage >= 18) {
-    fight.events.push({ type: 'heavyhit', defender });
-  }
-  if (defender.def.special.kind === 'uppercut' || move.kind === 'special') {
-    // uppercut-style specials launch the victim
-    if (attacker.def.special.kind === 'uppercut' && move.kind === 'special') {
-      defender.vy = -9;
-      defender.onGround = false;
-    }
-  }
-  fight.events.push({ type: 'hit', attacker, defender, damage });
-  return true;
-}
-
-function fireProjectile(fight, f, move) {
-  const sp = f.def.special;
-  const speed = sp.speed * f.facing;
-  fight.projectiles.push({
-    x: f.x + f.facing * 50, y: f.y - 78, vx: speed, vy: 0,
-    damage: Math.round(move.damage * (f.superActive ? 1.6 : 1)),
-    owner: f, kind: sp.kind, color: f.def.accent, core: f.def.color, life: 90,
-  });
-  fight.events.push({ type: 'projectile', fighter: f });
-}
-
-function stepAttack(fight, f, foe) {
+function advanceAttack(fight, f, foe, idx, events) {
   const atk = f.attack;
-  if (!atk) { f.state = 'idle'; return; }
+  const mv = atk.move;
   atk.t += 1;
-  const { move } = atk;
-  if (atk.t === move.startup + 1) {
-    // Active frame begins: resolve the strike (or launch the projectile).
-    if (atk.kind === 'special' && (f.def.special.kind === 'projectile' || f.def.special.kind === 'bolt')) {
-      fireProjectile(fight, f, move);
-      atk.hasHit = true;
-    } else if (atk.kind === 'special' && f.def.special.kind === 'teleport') {
-      // Vanish behind the foe, then strike from there.
-      f.x = foe.x - foe.facing * 70;
-      f.facing = -foe.facing;
-      addParticles(fight, f.x, f.y - 70, '#8f7bff', 18, 6);
-      atk.hasHit = resolveHit(fight, f, foe, move);
-    } else if (atk.kind === 'special' && f.def.special.kind === 'dash') {
-      f.vx = f.facing * 13;
-      atk.hasHit = resolveHit(fight, f, foe, move);
-    } else {
-      atk.hasHit = resolveHit(fight, f, foe, move);
-    }
-  } else if (atk.t > move.startup && atk.t <= move.startup + move.active && !atk.hasHit) {
-    atk.hasHit = resolveHit(fight, f, foe, move);
+  if (atk.specKind === 'dash') {
+    const lunging = atk.t >= mv.startup && atk.t < mv.startup + mv.active;
+    f.vx = lunging ? f.facing * 13 : 0;
+  } else {
+    f.vx = 0;
   }
-  if (atk.t >= move.startup + move.active + move.recovery) {
+  if (atk.specKind === 'uppercut' && atk.t === mv.startup) {
+    f.vy = -9.5;
+    f.onGround = false;
+  }
+  if (atk.specKind === 'teleport' && atk.t === 8) {
+    const dir = foe.x >= f.x ? 1 : -1;
+    f.x = Math.max(ARENA_LEFT + 30, Math.min(ARENA_RIGHT - 30, foe.x + dir * 72));
+    f.facing = -dir;
+  }
+  const live = atk.t >= mv.startup && atk.t < mv.startup + mv.active;
+  if (!atk.hasHit && live) {
+    if (atk.specKind === 'projectile' || atk.specKind === 'bolt') {
+      if (atk.t === mv.startup) {
+        fight.projectiles.push({
+          x: f.x + f.facing * 48,
+          y: f.y - 78,
+          vx: f.facing * (f.def.special.speed || 9),
+          damage: f.def.special.damage,
+          owner: idx,
+          kind: atk.specKind,
+          super: atk.super,
+          life: 220,
+        });
+        atk.hasHit = true;
+      }
+    } else if (inMeleeRange(f, foe, mv, atk.specKind === 'uppercut')) {
+      atk.hasHit = true;
+      const opts = {
+        stun: mv.stun, push: mv.push, heavy: atk.kind === 'heavy',
+        super: atk.super, launch: !!mv.launch,
+      };
+      events.push(...resolveHit(fight, f, foe, mv.damage, opts, idx, 1 - idx));
+    }
+  }
+  if (atk.t >= mv.startup + mv.active + mv.recovery) {
     f.attack = null;
     f.state = 'idle';
     f.stateT = 0;
-    f.superActive = false;
   }
 }
 
-function stepFighter(fight, f, foe, input) {
-  f.stateT += 1;
-  if (f.flashT > 0) f.flashT -= 1;
-  if (f.comboTimer > 0) {
-    f.comboTimer -= 1;
-    if (f.comboTimer === 0) f.combo = 0;
-  }
-  // Face the opponent while standing free on the ground.
-  if (f.onGround && (f.state === 'idle' || f.state === 'walk' || f.state === 'block')) {
-    f.facing = foe.x >= f.x ? 1 : -1;
-  }
-  if (f.state === 'ko' || f.state === 'win') {
-    f.vx *= 0.8;
-  } else if (f.state === 'hit') {
-    const stun = Math.round(14 * f.mods.stunMul);
-    if (f.stateT >= stun) { f.state = 'idle'; f.stateT = 0; }
-  } else if (f.state === 'blockstun') {
-    if (f.stateT >= 8) { f.state = 'idle'; f.stateT = 0; }
-  } else if (f.state === 'attack') {
-    stepAttack(fight, f, foe);
-  } else if (f.onGround) {
-    // Grounded, free to act.
-    const wantBlock = input.block && !input.left && !input.right;
-    if (input.jabPressed) startAttack(f, 'jab', fight);
-    else if (input.heavyPressed) startAttack(f, 'heavy', fight);
-    else if (input.specialPressed) startAttack(f, 'special', fight);
-    else if (input.jumpPressed) {
-      f.vy = -f.def.jump;
-      f.onGround = false;
-      f.state = 'jump';
-      f.stateT = 0;
-      addParticles(fight, f.x, FLOOR_Y, '#cccccc', 5, 2);
-    } else if (wantBlock) {
-      f.state = 'block';
-      f.blocking = true;
-    } else if (input.left || input.right) {
-      f.state = 'walk';
-      f.walkPhase += 1;
-      const dir = input.left ? -1 : 1;
-      // Holding away from the foe while standing also blocks (classic).
-      f.blocking = dir !== f.facing && input.block;
-      f.vx = dir * f.def.speed * f.mods.speedMul;
-    } else {
-      f.state = 'idle';
-      f.blocking = false;
-      f.vx = 0;
-    }
-    if (f.state !== 'block') f.blocking = input.block && f.onGround && f.state !== 'attack';
-  } else {
-    // Airborne: keep horizontal drift, allow a jump attack via jab.
-    if (input.jabPressed && !f.attack) startAttack(f, 'jab', fight);
-    if (input.left) f.vx = -f.def.speed * f.mods.speedMul * 0.8;
-    else if (input.right) f.vx = f.def.speed * f.mods.speedMul * 0.8;
-  }
-  // Physics.
-  f.vy += GRAVITY;
+function applyPhysics(f) {
   f.x += f.vx;
-  f.y += f.vy;
-  if (f.y >= FLOOR_Y) {
-    f.y = FLOOR_Y;
-    f.vy = 0;
-    if (!f.onGround) {
+  if (!f.onGround) {
+    f.y += f.vy;
+    f.vy += GRAVITY;
+    if (f.y >= FLOOR_Y) {
+      f.y = FLOOR_Y;
+      f.vy = 0;
       f.onGround = true;
-      if (f.state === 'jump') { f.state = 'idle'; f.stateT = 0; }
-      addParticles(fight, f.x, FLOOR_Y, '#bbbbbb', 4, 2);
-    }
-  }
-  if (f.state !== 'attack' && f.state !== 'hit' && f.state !== 'blockstun') f.vx *= 0.7;
-  // Arena walls and body push-apart.
-  f.x = Math.max(ARENA_LEFT + 30, Math.min(ARENA_RIGHT - 30, f.x));
-  const overlap = BODY_W - Math.abs(f.x - foe.x);
-  if (f.y > FLOOR_Y - BODY_H && foe.y > FLOOR_Y - BODY_H && overlap > 0 && Math.abs(f.y - foe.y) < 60) {
-    const push = overlap / 2 + 0.5;
-    if (f.x < foe.x) { f.x -= push; foe.x += push; }
-    else { f.x += push; foe.x -= push; }
-    f.x = Math.max(ARENA_LEFT + 30, Math.min(ARENA_RIGHT - 30, f.x));
-    foe.x = Math.max(ARENA_LEFT + 30, Math.min(ARENA_RIGHT - 30, foe.x));
-  }
-}
-
-function stepProjectiles(fight) {
-  for (const p of fight.projectiles) {
-    p.x += p.vx;
-    p.life -= 1;
-    const foe = p.owner === fight.f1 ? fight.f2 : fight.f1;
-    if (foe.state !== 'ko' && rectsOverlap(
-      { x: p.x - 14, y: p.y - 12, w: 28, h: 24 }, bodyRect(foe))) {
-      if (foe.blocking && foe.onGround && Math.sign(p.owner.x - foe.x) === foe.facing) {
-        foe.hp = Math.max(1, foe.hp - Math.max(1, Math.round(p.damage * 0.1)));
-        foe.state = 'blockstun';
-        foe.stateT = 0;
-        addParticles(fight, p.x, p.y, '#7fd4ff', 8, 4);
-      } else {
-        foe.hp -= p.damage;
-        foe.state = 'hit';
-        foe.stateT = 0;
-        foe.vx = Math.sign(p.vx) * 6;
-        foe.flashT = 6;
-        p.owner.meter = Math.min(100, p.owner.meter + 10);
-        fight.hitstop = 4;
-        fight.shake = Math.max(fight.shake, 5);
-        addParticles(fight, p.x, p.y, p.color, 16, 6);
-        fight.events.push({ type: 'hit', attacker: p.owner, defender: foe, damage: p.damage });
-      }
-      p.life = 0;
-    }
-    if (p.x < ARENA_LEFT || p.x > ARENA_RIGHT) p.life = 0;
-  }
-  fight.projectiles = fight.projectiles.filter((p) => p.life > 0);
-}
-
-function checkRoundEnd(fight) {
-  const { f1, f2 } = fight;
-  for (const [f, foe] of [[f1, f2], [f2, f1]]) {
-    if (f.hp <= 0 && f.state !== 'ko') {
-      if (f.mods.phoenix && !f.phoenixUsed) {
-        f.phoenixUsed = true;
-        f.hp = 30;
+      if (f.state === 'jump') {
         f.state = 'idle';
         f.stateT = 0;
-        fight.shake = 10;
-        addParticles(fight, f.x, f.y - 70, '#ff7b00', 30, 8);
-        fight.events.push({ type: 'phoenix', fighter: f });
-        continue;
       }
-      f.hp = 0;
-      f.state = 'ko';
-      f.stateT = 0;
-      f.vy = -7;
-      f.onGround = false;
-      foe.state = 'win';
-      foe.stateT = 0;
-      foe.wins += 1;
-      fight.roundWinner = foe === f1 ? 0 : 1;
-      fight.phase = 'roundEnd';
-      fight.phaseT = 0;
-      fight.banner = 'K.O.!';
-      fight.bannerSub = `${foe.def.name} takes round ${fight.round}`;
-      fight.shake = 12;
-      addParticles(fight, f.x, f.y - 70, '#ff3838', 34, 9);
-      fight.events.push({ type: 'ko', winner: foe, loser: f });
-      return;
     }
+  } else {
+    f.y = FLOOR_Y;
   }
+  if (f.x < ARENA_LEFT) f.x = ARENA_LEFT;
+  if (f.x > ARENA_RIGHT) f.x = ARENA_RIGHT;
 }
 
-function endRoundByTime(fight) {
-  const { f1, f2 } = fight;
-  if (f1.hp === f2.hp) {
-    fight.banner = 'DRAW';
-    fight.bannerSub = 'Round replayed — nobody takes it';
-    fight.phase = 'roundEnd';
-    fight.phaseT = 0;
-    fight.roundWinner = -1;
+// One fighter for one frame: stun ticks down, attacks play out, jumps
+// arc, and neutral fighters walk, guard, leap or start a move.
+function stepFighter(fight, f, foe, input, idx, events) {
+  if (f.flashT > 0) f.flashT -= 1;
+  if (f.state === 'ko') {
+    f.vx *= 0.8;
+    applyPhysics(f);
     return;
   }
-  const winner = f1.hp > f2.hp ? f1 : f2;
-  const loser = winner === f1 ? f2 : f1;
-  winner.wins += 1;
-  winner.state = 'win';
-  loser.state = 'idle';
-  fight.roundWinner = winner === f1 ? 0 : 1;
-  fight.phase = 'roundEnd';
-  fight.phaseT = 0;
-  fight.banner = 'TIME UP';
-  fight.bannerSub = `${winner.def.name} takes round ${fight.round} on health`;
-  fight.events.push({ type: 'timeout', winner });
+  if (f.state === 'hit' || f.state === 'blockstun') {
+    f.stateT += 1;
+    f.vx *= 0.82;
+    if (f.stateT >= f.stunT) {
+      f.state = 'idle';
+      f.stateT = 0;
+    }
+    applyPhysics(f);
+    return;
+  }
+  if (f.state === 'attack') {
+    advanceAttack(fight, f, foe, idx, events);
+    applyPhysics(f);
+    return;
+  }
+  if (f.state === 'jump') {
+    const drift = f.def.speed * f.mods.speedMul * 0.85;
+    if (input.left && !input.right) f.vx = -drift;
+    else if (input.right && !input.left) f.vx = drift;
+    applyPhysics(f);
+    return;
+  }
+
+  f.facing = foe.x >= f.x ? 1 : -1;
+  if (input.jumpPressed && f.onGround) {
+    f.vy = -f.def.jump;
+    f.onGround = false;
+    f.state = 'jump';
+    f.stateT = 0;
+    f.blocking = false;
+  } else if (input.jabPressed) {
+    startAttack(fight, f, 'jab', foe, idx, events);
+  } else if (input.heavyPressed) {
+    startAttack(fight, f, 'heavy', foe, idx, events);
+  } else if (input.specialPressed && f.meter >= 50) {
+    startAttack(fight, f, 'special', foe, idx, events);
+  } else if (input.block && f.onGround) {
+    f.state = 'block';
+    f.vx = 0;
+    f.blocking = true;
+  } else {
+    f.blocking = false;
+    const speed = f.def.speed * f.mods.speedMul;
+    if (input.left && !input.right) {
+      f.vx = -speed;
+      f.state = 'walk';
+      f.walkPhase += 1;
+    } else if (input.right && !input.left) {
+      f.vx = speed;
+      f.state = 'walk';
+      f.walkPhase += 1;
+    } else {
+      f.vx = 0;
+      f.state = 'idle';
+    }
+  }
+  applyPhysics(f);
 }
 
-export function resetRound(fight) {
-  fight.f1.x = 420; fight.f1.y = FLOOR_Y; fight.f1.vx = 0; fight.f1.vy = 0;
-  fight.f1.facing = 1; fight.f1.hp = fight.f1.maxHp; fight.f1.state = 'idle';
-  fight.f1.stateT = 0; fight.f1.attack = null; fight.f1.onGround = true;
-  fight.f1.combo = 0; fight.f1.flashT = 0;
-  fight.f2.x = 860; fight.f2.y = FLOOR_Y; fight.f2.vx = 0; fight.f2.vy = 0;
-  fight.f2.facing = -1; fight.f2.hp = fight.f2.maxHp; fight.f2.state = 'idle';
-  fight.f2.stateT = 0; fight.f2.attack = null; fight.f2.onGround = true;
-  fight.f2.combo = 0; fight.f2.flashT = 0;
-  fight.timerFrames = ROUND_TIME * 60;
-  fight.projectiles = [];
-  fight.phase = 'intro';
-  fight.phaseT = 0;
-  fight.roundWinner = -1;
-  fight.banner = '';
-  fight.bannerSub = '';
+function keepApart(fight) {
+  const { f1, f2 } = fight;
+  const gap = f2.x - f1.x;
+  if (Math.abs(gap) >= BODY_GAP) return;
+  const push = (BODY_GAP - Math.abs(gap)) / 2;
+  const dir = gap >= 0 ? 1 : -1;
+  f1.x = Math.max(ARENA_LEFT, f1.x - dir * push);
+  f2.x = Math.min(ARENA_RIGHT, f2.x + dir * push);
 }
 
-/** Advance the fight one 1/60s step. Inputs are held/pressed key sets. */
+function stepProjectiles(fight, events) {
+  const keep = [];
+  for (const p of fight.projectiles) {
+    // A knockout or a drawn round clears the air: nothing fired before
+    // it may land in the round that follows.
+    if (fight.phase !== 'fight') break;
+    p.x += p.vx;
+    p.life -= 1;
+    const foe = p.owner === 0 ? fight.f2 : fight.f1;
+    const foeIdx = p.owner === 0 ? 1 : 0;
+    const near = Math.abs(p.x - foe.x) < 44 && Math.abs(p.y - (foe.y - 70)) < 80;
+    if (near && foe.state !== 'ko') {
+      const att = p.owner === 0 ? fight.f1 : fight.f2;
+      const opts = { stun: 15, push: 5, heavy: false, super: p.super, launch: false };
+      events.push(...resolveHit(fight, att, foe, p.damage, opts, p.owner, foeIdx));
+      continue;
+    }
+    if (p.life > 0 && p.x > ARENA_LEFT - 40 && p.x < ARENA_RIGHT + 40) keep.push(p);
+  }
+  fight.projectiles = fight.phase === 'fight' ? keep : [];
+}
+
+/** Advance the match one fixed frame. Returns the frame's events. */
 export function stepFight(fight, in1, in2) {
-  fight.events = [];
-  if (fight.shake > 0) fight.shake -= 0.5;
-  for (const p of fight.particles) {
-    p.x += p.vx; p.y += p.vy; p.vy += 0.15; p.life -= 1;
-  }
-  fight.particles = fight.particles.filter((p) => p.life > 0);
-
-  if (fight.phase === 'intro') {
-    fight.phaseT += 1;
-    if (fight.phaseT === 1) fight.banner = `ROUND ${fight.round}`;
-    if (fight.phaseT === 45) fight.banner = 'FIGHT!';
-    if (fight.phaseT >= 70) {
-      fight.phase = 'fight';
-      fight.phaseT = 0;
-      fight.banner = '';
-    }
-    return fight.events;
-  }
-  if (fight.phase === 'roundEnd') {
-    fight.phaseT += 1;
-    if (fight.hitstop > 0) { fight.hitstop -= 1; return fight.events; }
-    stepFighter(fight, fight.f1, fight.f2, { left: false, right: false, jump: false, block: false, jabPressed: false, heavyPressed: false, specialPressed: false, jumpPressed: false });
-    stepFighter(fight, fight.f2, fight.f1, { left: false, right: false, jump: false, block: false, jabPressed: false, heavyPressed: false, specialPressed: false, jumpPressed: false });
-    if (fight.phaseT >= 110) {
-      if (fight.f1.wins >= ROUNDS_TO_WIN || fight.f2.wins >= ROUNDS_TO_WIN) {
-        fight.matchWinner = fight.f1.wins >= ROUNDS_TO_WIN ? 0 : 1;
-        fight.phase = 'matchEnd';
-        fight.phaseT = 0;
-        fight.banner = fight.matchWinner === 0 ? `${fight.f1.def.name} WINS!` : `${fight.f2.def.name} WINS!`;
-        fight.bannerSub = fight.f1.wins >= ROUNDS_TO_WIN
-          ? `${fight.f1.wins} rounds to ${fight.f2.wins}` : `${fight.f2.wins} rounds to ${fight.f1.wins}`;
-      } else {
-        fight.round += 1;
-        resetRound(fight);
-      }
-    }
-    return fight.events;
-  }
-  if (fight.phase === 'matchEnd') {
-    fight.phaseT += 1;
-    return fight.events;
-  }
-  // phase 'fight'
-  fight.timerFrames -= 1;
-  if (fight.timerFrames <= 0) {
-    endRoundByTime(fight);
-    return fight.events;
-  }
+  const events = [];
+  if (fight.phase === 'matchEnd') return events;
   if (fight.hitstop > 0) {
     fight.hitstop -= 1;
-    return fight.events;
+    return events;
   }
-  stepFighter(fight, fight.f1, fight.f2, in1);
-  stepFighter(fight, fight.f2, fight.f1, in2);
-  stepProjectiles(fight);
-  checkRoundEnd(fight);
-  return fight.events;
-}
 
-export { BODY_W, BODY_H, STEP };
+  if (fight.phase === 'intro') {
+    fight.introT += 1;
+    if (fight.introT >= 60) {
+      fight.phase = 'fight';
+      fight.introT = 0;
+      events.push({ type: 'roundStart', round: fight.round });
+    }
+  } else if (fight.phase === 'fight') {
+    stepFighter(fight, fight.f1, fight.f2, in1, 0, events);
+    stepFighter(fight, fight.f2, fight.f1, in2, 1, events);
+    keepApart(fight);
+    stepProjectiles(fight, events);
+    fight.timeLeft -= STEP;
+    for (const f of [fight.f1, fight.f2]) {
+      if (f.comboT > 0) {
+        f.comboT -= 1;
+        if (f.comboT === 0) f.combo = 0;
+      }
+      f.meter = Math.min(100, f.meter + 0.02);
+    }
+    if (fight.phase === 'fight' && fight.timeLeft <= 0) {
+      fight.timeLeft = 0;
+      if (fight.f1.hp === fight.f2.hp) {
+        resetPositions(fight);
+        fight.phase = 'intro';
+        fight.introT = 0;
+        events.push({ type: 'timeUp', winner: -1 });
+      } else {
+        const winner = fight.f1.hp > fight.f2.hp ? 0 : 1;
+        events.push({ type: 'timeUp', winner });
+        endRound(fight, winner, 'time');
+      }
+    }
+  } else if (fight.phase === 'roundEnd') {
+    stepFighter(fight, fight.f1, fight.f2, { left: false, right: false, jump: false, block: false, jabPressed: false, heavyPressed: false, specialPressed: false, jumpPressed: false }, 0, events);
+    stepFighter(fight, fight.f2, fight.f1, { left: false, right: false, jump: false, block: false, jabPressed: false, heavyPressed: false, specialPressed: false, jumpPressed: false }, 1, events);
+    fight.roundEndT += 1;
+    if (fight.roundEndT >= 100) {
+      const winner = fight.roundWinner;
+      const champ = winner === 0 ? fight.f1 : fight.f2;
+      if (champ.wins >= ROUNDS_TO_WIN) {
+        fight.phase = 'matchEnd';
+        fight.matchWinner = winner;
+        events.push({ type: 'matchEnd', winner });
+      } else {
+        fight.round += 1;
+        resetPositions(fight);
+        fight.phase = 'intro';
+        fight.introT = 0;
+      }
+    }
+  }
+
+  for (const f of [fight.f1, fight.f2]) {
+    const gap = f.hp - f.ghostHp;
+    f.ghostHp += gap * 0.06;
+    if (Math.abs(f.hp - f.ghostHp) < 0.5) f.ghostHp = f.hp;
+  }
+  for (const fx of fight.fx) fx.t += 1;
+  fight.fx = fight.fx.filter((fx) => fx.t < fx.life);
+  if (fight.shake > 0) fight.shake *= 0.85;
+  return events;
+}
